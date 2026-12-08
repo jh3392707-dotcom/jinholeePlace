@@ -189,7 +189,7 @@ async function flush(){
  flushing=true;syncUI();const t0=Date.now();let wrote=0,lastOp=null;
  try{
   while(outbox.length){
-   const batch=outbox.slice(0,4); // 서로 다른 문서는 4개씩 동시에 저장
+   const batch=outbox.slice(0,8); // 서로 다른 문서는 8개씩 동시에 저장
    const res=await Promise.allSettled(batch.map(exec));let retry=false,bad=false;
    res.forEach((r,i)=>{const op=batch[i];
     if(r.status==='fulfilled'){outbox=outbox.filter(o=>o!==op);recent.push({...op,until:Date.now()+45000});wrote++;lastOp=op;lastOk=Date.now()}
@@ -201,10 +201,10 @@ async function flush(){
    if(retry){clearTimeout(retryT);retryT=setTimeout(flush,5000);break}
   }
  }finally{flushing=false}
- if(wrote&&!lastErr){ // 한 번 저장한 뒤 마지막 항목만 다시 읽어 확인, 다른 기기에 알림 표시
+ if(wrote&&!lastErr){ // 저장 끝 → 곧바로 다른 기기에 알림(rev)과 '동기화됨' 표시. 확인 읽기는 기다리지 않고 동시에 진행
   perf.write=Date.now()-t0;
-  try{if(lastOp&&lastOp.k==='set'&&lastOp.col!=='meta'){const v=await db.collection(lastOp.col).doc(lastOp.id).get();if(!v.exists&&!outbox.some(o=>o.col===lastOp.col&&o.id===lastOp.id)){lastErr='verify';outbox.push(lastOp);saveOb();clearTimeout(retryT);retryT=setTimeout(flush,3000)}}}catch(e){}
   db.doc('meta/rev').set({t:Date.now(),dev:DEV}).catch(()=>{});
+  if(lastOp&&lastOp.k==='set'&&lastOp.col!=='meta'){const lo=lastOp;db.collection(lo.col).doc(lo.id).get().then(v=>{if(!v.exists&&!outbox.some(o=>o.col===lo.col&&o.id===lo.id)){lastErr='verify';outbox.push(lo);saveOb();clearTimeout(retryT);retryT=setTimeout(flush,3000);syncUI()}}).catch(()=>{})}
  }
  if(!outbox.length&&!lastErr)afterFlush();
  syncUI();
@@ -229,7 +229,7 @@ async function speedTest(){
   toast('읽기 평균 '+perf.ping+'ms · 쓰기 '+w+'ms')}catch(e){toast('측정 실패: '+((e&&e.code)||'error'))}
 }
 function afterFlush(){
- if(itemTotal(S)>0&&Date.now()-lastDaily>600000){lastDaily=Date.now();writeBackup(ymd(today()),dataSnapshot()).catch(()=>{});takeLocalSnap()}
+ if(itemTotal(S)>0&&Date.now()-lastDaily>1800000){lastDaily=Date.now();writeBackup(ymd(today()),dataSnapshot()).catch(()=>{});takeLocalSnap()}
 }
 /* 백업 (문서 하나 한도를 넘지 않도록 조각내서 저장) */
 async function writeBackup(id,data){
@@ -303,7 +303,7 @@ async function init(){
  },e=>{});
  db.doc('meta/deleted').onSnapshot(s=>{if(s.exists){deletedIds={...(s.data().ids||{}),...deletedIds};cacheSave()}},e=>{});
  flush();cleanupOld();
- setInterval(pollRev,8000);pollRev();
+ setInterval(pollRev,5000);pollRev();
 }
 let lastWeekSeen='';setInterval(()=>{const w=weekId(0);if(lastWeekSeen&&w!==lastWeekSeen){render()} // 앱을 켜 둔 채 월요일이 되면 조언 버튼·철칙을 자동으로 새로 그림
  lastWeekSeen=w},30000);setTimeout(()=>{lastWeekSeen=weekId(0)},0);
