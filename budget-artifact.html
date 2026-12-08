@@ -148,7 +148,7 @@ let tab='home',cur=ym(today()),openCat=null,txType='out',mode='connecting',db=nu
  * 3) 낡은 화면 차단(APP_VER)  4) 갑자기 텅 빈 서버 보호(guard)  5) 나중에 고친 쪽이 이김(_m)
  * 6) 저장 후 다시 읽어 확인  7) 3시간 단위·매일 서버 백업 + 기기 스냅샷  8) 직접 지운 항목 기록(백업 복원 때 되살리지 않음)
  */
-const APP_VER=3,CK='gagyebu_cache_v2',OBK='gagyebu_outbox_v1',LSNAP='gagyebu_snaps_v1',CHUNK=60000;
+const APP_VER=4,CK='gagyebu_cache_v2',OBK='gagyebu_outbox_v1',LSNAP='gagyebu_snaps_v1',CHUNK=60000;
 const DEV=(()=>{try{let d=localStorage.getItem('gagyebu_dev');if(!d){d=Math.random().toString(36).slice(2,8);localStorage.setItem('gagyebu_dev',d)}return d}catch(e){return Math.random().toString(36).slice(2,8)}})();
 let outbox=[],deletedIds={},serverCopy={},guard={},stale=false,flushing=false,retryT=0,lastOk=0,lastPreSlot='',lastDaily=0,cleaned=false;
 try{outbox=JSON.parse(localStorage.getItem(OBK))||[]}catch(e){}
@@ -160,70 +160,114 @@ const clean=o=>{const r={};for(const k in o)if(o[k]!==undefined&&k!=='id')r[k]=o
 const dataSnapshot=()=>({tx:S.tx,assets:S.assets,fixed:S.fixed,goals:S.goals,advice:S.advice,income:S.income,settings:S.settings,divs:S.divs,snaps:S.snaps,rules:S.rules,deleted:deletedIds});
 const itemTotal=o=>COLS.reduce((s,c)=>s+((o[c]||[]).length),0);
 
-/* 저장: 먼저 이 기기에 반영하고, 대기열에 넣어 서버로 보냄 */
-function enqueue(op){outbox=outbox.filter(o=>!(o.col===op.col&&o.id===op.id));outbox.push(op);saveOb();flush()}
+/* 저장 방식 (다이어리와 같은 방식): 이 기기에 먼저 반영 → 1.2초 모아서 전체를 한 번에 서버(sync/c0…)에 올림.
+   다른 기기는 sync/meta 하나만 듣다가 바뀌면 받아서 항목 단위로 합침(나중에 고친 쪽·지운 기록 반영) */
 const mOf=x=>{const m=(x&&x._m)||0;return m>Date.now()+120000?0:m}; // 기기 시계가 크게 어긋난 미래 시각은 무시
 let linkMap=null;const INKASSET={'애드포스트':'네이버 애드포스트','레뷰':'레뷰포인트'};
 function linkSum(id){if(!linkMap){linkMap={};S.tx.forEach(t=>{if(t.asset)linkMap[t.asset]=(linkMap[t.asset]||0)+(t.type==='in'?t.amt:-t.amt)})}return linkMap[id]||0}
+let perf={load:0,write:0,ping:0},initT=Date.now();
+let remoteT=0,remoteR='',pushing=false,again=false,pushTimer=0,pullTimer=0,loadedRemote=false,lastRemote=null,stateBumped=false,errN=0;
+function enqueue(op){outbox=outbox.filter(o=>!(o.col===op.col&&o.id===op.id));outbox.push({k:op.k,col:op.col,id:op.id,m:op.m});saveOb();syncUI();schedulePush(700)}
+const schedulePush=ms=>{clearTimeout(pushTimer);pushTimer=setTimeout(()=>push(),ms)};
 function put(col,o){linkMap=null;
  if(!o.id)o.id=uid();o._m=Date.now();
  const i=S[col].findIndex(x=>x.id===o.id);i>=0?S[col][i]=o:S[col].push(o);
  delete deletedIds[o.id];cacheSave();render();
- if(mode!=='local')enqueue({k:'set',col,id:o.id,data:clean(o),m:o._m}); // 연결 중이어도 대기열에 담아 두었다가 연결되면 보냄
+ if(mode!=='local')enqueue({k:'set',col,id:o.id,m:o._m});
 }
 function del(col,id){linkMap=null;
  S[col]=S[col].filter(x=>x.id!==id);deletedIds[id]=Date.now();cacheSave();render();
- if(mode!=='local'){enqueue({k:'del',col,id,m:Date.now()});enqueue({k:'set',col:'meta',id:'deleted',data:{ids:deletedIds},m:Date.now()})}
+ if(mode!=='local')enqueue({k:'del',col,id,m:Date.now()});
 }
-let perf={load:0,write:0,ping:0},initT=Date.now(),lastRevSeen=0,recent=[]; // recent: 방금 서버에 저장한 항목 (서버 알림이 늦어 옛 값이 되돌아오는 것을 막음)
-async function exec(op){
- preSlotBackup(); // 기다리지 않고 백그라운드에서 (예전에는 매 저장마다 기다렸어요)
- const ref=op.col==='meta'?db.doc('meta/'+op.id):db.collection(op.col).doc(op.id);
- if(op.k==='del'){await ref.delete();return}
- if(op.col==='meta'&&op.id==='deleted'){op.data={ids:{...deletedIds}}}
- else{const c=(serverCopy[op.col]||[]).find(x=>x.id===op.id);if(c&&mOf(c)>op.m)return} // 서버 쪽이 더 나중에 고쳐졌으면 서버가 이김 (서버에 다시 묻지 않고 이미 받아 둔 값으로 판단)
- await ref.set(op.data);
+const canon=o=>COLS.map(c=>(o[c]||[]).slice().sort((a,b)=>a.id<b.id?-1:1).map(x=>JSON.stringify(Object.keys(x).sort().map(k=>[k,x[k]]))).join('|')).join('||')+'##'+Object.keys(o.deleted||{}).sort().map(k=>k+':'+o.deleted[k]).join(',');
+/* 서버 내용과 이 기기 내용을 항목 단위로 합침: 같은 항목은 나중에 고친 쪽, 직접 지운 기록은 반영, 한쪽에만 있는 항목은 둘 다 살림 */
+function mergeCols(rem){
+ const del={...(rem.deleted||{})};for(const k in deletedIds)del[k]=Math.max(del[k]||0,deletedIds[k]);deletedIds=del;
+ COLS.forEach(c=>{const dirty=new Set(outbox.filter(o=>o.col===c).map(o=>o.id)),L=new Map(S[c].map(x=>[x.id,x])),seen=new Set(),out=[];
+  (rem[c]||[]).forEach(r=>{if(!r||!r.id)return;seen.add(r.id);const l=L.get(r.id);
+   out.push(l&&(mOf(l)>mOf(r)||(mOf(l)===mOf(r)&&dirty.has(r.id)))?l:r)});
+  S[c].forEach(l=>{if(!seen.has(l.id))out.push(l)});
+  S[c]=out.filter(x=>!(deletedIds[x.id]!==undefined&&deletedIds[x.id]>=mOf(x)));
+ });
+ linkMap=null;
 }
-async function flush(){
- if(flushing||mode!=='cloud'||stale)return;
- flushing=true;syncUI();const t0=Date.now();let wrote=0,lastOp=null;
+async function fetchRemote(meta){
+ const ds=await Promise.all(Array.from({length:meta.n||0},(_,i)=>db.doc('sync/c'+i).get()));let str='';
+ for(const d of ds){if(!d.exists)return null;const x=d.data();if(meta.r!==undefined&&x.r!==meta.r)return null;str+=x.s}
+ try{const o=JSON.parse(str);return o&&typeof o==='object'?o:null}catch(e){return null}
+}
+const setServerCopy=o=>{COLS.forEach(c=>serverCopy[c]=(o[c]||[]).slice());lastRemote=JSON.parse(JSON.stringify({...Object.fromEntries(COLS.map(c=>[c,o[c]||[]])),deleted:o.deleted||{}}))};
+/* 서버 내용을 받아 합침. 결과: true / 'guard'(서버가 갑자기 비어 있음) / false(조각이 아직 안 맞음) */
+async function pullMerge(meta){
+ const o=await fetchRemote(meta);if(!o)return false;
+ if(meta.ow){ // 다른 기기에서 직접 고른 덮어쓰기·복원: 그 내용 그대로 따름 (이 기기 내용은 임시 저장본에 남김)
+  takeLocalSnapForce();COLS.forEach(c=>S[c]=(o[c]||[]).slice());deletedIds={...(o.deleted||{})};
+  outbox=[];saveOb();setServerCopy(o);remoteT=meta.t;remoteR=meta.r;guard={};cacheSave();render();syncUI();return true}
+ const rtot=itemTotal(o);
+ if(!rtot&&itemTotal(S)>=3&&!outbox.length){COLS.forEach(c=>{if(S[c].length)guard[c]=true});setServerCopy(o);syncUI();render();return 'guard'}
+ takeLocalSnap();setServerCopy(o);mergeCols(o);guard={};remoteT=meta.t;remoteR=meta.r;cacheSave();render();syncUI();return true
+}
+async function push(force,overwrite){
+ clearTimeout(pushTimer);
+ if(mode!=='cloud'||stale||!loadedRemote)return;
+ if(pushing){again=true;return}
+ pushing=true;again=false;syncUI();const sent=outbox.slice(),t0=Date.now();let done=false;
  try{
-  while(outbox.length){
-   const batch=outbox.slice(0,8); // 서로 다른 문서는 8개씩 동시에 저장
-   const res=await Promise.allSettled(batch.map(exec));let retry=false,bad=false;
-   res.forEach((r,i)=>{const op=batch[i];
-    if(r.status==='fulfilled'){outbox=outbox.filter(o=>o!==op);recent.push({...op,until:Date.now()+45000});wrote++;lastOp=op;lastOk=Date.now()}
-    else{const c=(r.reason&&r.reason.code)||'error';
-     if(['invalid_argument','quota_exceeded','transform_error'].includes(c)){outbox=outbox.filter(o=>o!==op);lastErr=c;bad=true;toast('저장할 수 없는 항목을 건너뛰었어요 ('+c+')')}
-     else{lastErr=c;bad=true;retry=true}}});
-   if(!bad)lastErr='';
-   saveOb();
-   if(retry){clearTimeout(retryT);retryT=setTimeout(flush,5000);break}
+  const m=await db.doc('sync/meta').get(),mm=m.exists?m.data():null;perf.ping=Date.now()-t0;
+  if(mm&&(mm.v||0)>APP_VER){stale=true;syncUI();toast('🔄 새 버전이 나왔어요. 새로고침해 주세요');pushing=false;return} // 낡은 화면은 서버에 쓰지 않음
+  if(!overwrite&&mm&&(mm.t!==remoteT||mm.r!==remoteR)){ // 다른 기기가 먼저 저장했으면 그 내용과 합친 뒤 올림
+   const r=await pullMerge(mm);
+   if(r==='guard'){pushing=false;return}
+   if(!r){lastErr='합치는 중';pushing=false;schedulePush(3000);syncUI();return}
   }
- }finally{flushing=false}
- if(wrote&&!lastErr){ // 저장 끝 → 곧바로 다른 기기에 알림(rev)과 '동기화됨' 표시. 확인 읽기는 기다리지 않고 동시에 진행
-  perf.write=Date.now()-t0;
-  db.doc('meta/rev').set({t:Date.now(),dev:DEV}).catch(()=>{});
-  if(lastOp&&lastOp.k==='set'&&lastOp.col!=='meta'){const lo=lastOp;db.collection(lo.col).doc(lo.id).get().then(v=>{if(!v.exists&&!outbox.some(o=>o.col===lo.col&&o.id===lo.id)){lastErr='verify';outbox.push(lo);saveOb();clearTimeout(retryT);retryT=setTimeout(flush,3000);syncUI()}}).catch(()=>{})}
- }
- if(!outbox.length&&!lastErr)afterFlush();
- syncUI();
+  const st={...Object.fromEntries(COLS.map(c=>[c,S[c]])),deleted:deletedIds};
+  if(!force&&!overwrite&&lastRemote&&canon(st)===canon(lastRemote)){outbox=outbox.filter(o=>!sent.includes(o));saveOb();lastErr='';errN=0;lastOk=Date.now();done=true}
+  else{
+   if(overwrite&&lastRemote){try{await writeBackup('pre-overwrite-'+Date.now(),lastRemote)}catch(e){}}
+   else preSlotBackup();
+   const json=JSON.stringify(st),parts=[],t=Date.now(),rev=Math.random().toString(36).slice(2,8);
+   for(let i=0;i<json.length;i+=CHUNK)parts.push(json.slice(i,i+CHUNK));
+   const oldT=remoteT,oldR=remoteR;
+   await Promise.all(parts.map((p,i)=>db.doc('sync/c'+i).set({s:p,r:rev})));
+   remoteT=t;remoteR=rev; // 내가 올린 것의 알림이 되돌아와도 무시하도록 미리 기록
+   try{await db.doc('sync/meta').set(overwrite?{t,dev:DEV,n:parts.length,r:rev,v:APP_VER,ow:1}:{t,dev:DEV,n:parts.length,r:rev,v:APP_VER})}catch(e){remoteT=oldT;remoteR=oldR;throw e}
+   perf.write=Date.now()-t0;outbox=outbox.filter(o=>!sent.includes(o));saveOb();lastErr='';errN=0;lastOk=Date.now();done=true;guard={};
+   setServerCopy(JSON.parse(json));syncUI();
+   if(!stateBumped){stateBumped=true;db.doc('meta/state').set({seeded:true,v:APP_VER}).catch(()=>{})} // 예전 버전 화면은 이걸 보고 멈춤
+   // 확인: 올린 조각이 다 내 것인지 (동시에 올린 다른 기기가 덮어썼으면 다음 번에 그 내용과 합침)
+   Promise.all([db.doc('sync/meta').get(),...parts.map((_,i)=>db.doc('sync/c'+i).get())]).then(rs=>{
+    const ok=rs[0].exists&&rs[0].data().r===rev&&rs.slice(1).every(d=>d.exists&&d.data().r===rev);
+    if(!ok){remoteT=-1;remoteR='';again=true;schedulePush(500)}else afterFlush()}).catch(()=>{});
+  }
+ }catch(e){const c=(e&&e.code)||'error';lastErr=c;errN++;
+  if(['invalid_argument','quota_exceeded'].includes(c)){toast('저장할 수 없어요 ('+c+') — 데이터가 너무 큰지 확인해 주세요')}
+  schedulePush(Math.min(30000,3000*errN*(c==='resource_exhausted'?3:1)))}
+ pushing=false;syncUI();
+ if(done&&(again||outbox.length))schedulePush(300);
 }
-async function softReload(){ // 다른 기기가 저장했을 때 바로 가져오기 (실시간 알림이 늦을 때 대비)
- try{const rs=await Promise.all(COLS.map(c=>db.collection(c).get()));
-  rs.forEach((q,i)=>{const c=COLS[i],arr=q.docs.map(d=>({id:d.id,...d.data()}));
-   if(!arr.length&&S[c].length>=3&&!outbox.some(o=>o.col===c)){guard[c]=true;return}
-   serverCopy[c]=arr;applyServer(c,arr)});
-  cacheSave();render();syncUI()}catch(e){}
+function applyMeta(mm){
+ if(!mm||!loadedRemote)return;
+ if((mm.v||0)>APP_VER){if(!stale){stale=true;syncUI();toast('🔄 새 버전이 나왔어요. 새로고침해 주세요')}return}
+ if(mm.t===remoteT&&mm.r===remoteR)return;
+ clearTimeout(pullTimer);
+ const go=async n=>{
+  if(pushing){pullTimer=setTimeout(()=>go(n),1200);return}
+  if(mm.t===remoteT&&mm.r===remoteR)return;
+  syncUI();
+  try{const r=await pullMerge(mm);
+   if(!r){if(n<5)pullTimer=setTimeout(()=>go(n+1),3000);return} // 아직 올라오는 중일 수 있어 잠시 뒤 다시
+   if(r===true&&(outbox.length||canon({...Object.fromEntries(COLS.map(c=>[c,S[c]])),deleted:deletedIds})!==canon(lastRemote)))schedulePush(300); // 내 변경이 섞였으면 합친 결과를 다시 올림
+  }catch(e){}
+  syncUI()};
+ go(0);
 }
 async function pollRev(){
- if(!db||document.hidden||flushing||stale)return;
- try{const t0=Date.now(),r=await db.doc('meta/rev').get();perf.ping=Date.now()-t0;
-  if(r.exists){const d=r.data();if(d.dev!==DEV&&d.t!==lastRevSeen){lastRevSeen=d.t;await softReload()}else lastRevSeen=d.t||lastRevSeen}}catch(e){}
+ if(!db||document.hidden||pushing||stale||!loadedRemote)return;
+ try{const t0=Date.now(),r=await db.doc('sync/meta').get();perf.ping=Date.now()-t0;if(r.exists)applyMeta(r.data())}catch(e){}
 }
 async function speedTest(){
  close();toast('⏱ 속도 측정 중…');
- try{const rs=[];for(let i=0;i<3;i++){const t=Date.now();await db.doc('meta/rev').get();rs.push(Date.now()-t)}
+ try{const rs=[];for(let i=0;i<3;i++){const t=Date.now();await db.doc('sync/meta').get();rs.push(Date.now()-t)}
   const t1=Date.now();await db.doc('meta/ping').set({t:t1,dev:DEV});const w=Date.now()-t1;
   perf.ping=Math.round(rs.reduce((a,b)=>a+b,0)/3);perf.write=w;
   toast('읽기 평균 '+perf.ping+'ms · 쓰기 '+w+'ms')}catch(e){toast('측정 실패: '+((e&&e.code)||'error'))}
@@ -234,7 +278,7 @@ function afterFlush(){
 /* 백업 (문서 하나 한도를 넘지 않도록 조각내서 저장) */
 async function writeBackup(id,data){
  const json=JSON.stringify(data),parts=[];for(let i=0;i<json.length;i+=CHUNK)parts.push(json.slice(i,i+CHUNK));
- for(let i=0;i<parts.length;i++)await db.doc('backups/'+id+'_c'+i).set({s:parts[i]});
+ await Promise.all(parts.map((p,i)=>db.doc('backups/'+id+'_c'+i).set({s:p})));
  await db.doc('backups/'+id).set({t:Date.now(),n:parts.length,dev:DEV});
 }
 async function readBackup(id){
@@ -245,11 +289,11 @@ async function readBackup(id){
 async function deleteBackup(id){try{const m=await db.doc('backups/'+id).get();if(!m.exists)return;for(let i=0;i<m.data().n;i++)await db.doc('backups/'+id+'_c'+i).delete();await db.doc('backups/'+id).delete()}catch(e){}}
 async function preSlotBackup(){ // 3시간마다 한 번, 덮어쓰기 직전 서버 내용을 따로 보관 (백그라운드)
  const n=new Date(),slot=ymd(n)+'-'+pad(Math.floor(n.getHours()/3)*3);if(slot===lastPreSlot)return;lastPreSlot=slot;
- if(!itemTotal(serverCopy))return;
- const snap=JSON.parse(JSON.stringify({...serverCopy,deleted:deletedIds})); // 저장 전 상태를 지금 복사해 둠
+ if(!lastRemote||!itemTotal(lastRemote))return;
+ const snap=JSON.parse(JSON.stringify(lastRemote));
  try{const x=await db.doc('backups/pre-'+slot).get();if(!x.exists)await writeBackup('pre-'+slot,snap)}catch(e){}
 }
-function cleanupOld(){ // 오래된 백업 정리: 하루 한 번, 열고 30초 뒤에 하나씩 (예전에는 열 때마다 17개를 한꺼번에 읽어서 느려졌어요)
+function cleanupOld(){ // 오래된 백업 정리: 하루 한 번, 열고 30초 뒤에 하나씩
  if(cleaned||!db)return;cleaned=true;
  const old=Date.now()-90*864e5;Object.keys(deletedIds).forEach(k=>{if(deletedIds[k]<old)delete deletedIds[k]});
  try{const k='gagyebu_clean';if(localStorage.getItem(k)===ymd(today()))return;localStorage.setItem(k,ymd(today()))}catch(e){}
@@ -260,60 +304,61 @@ function cleanupOld(){ // 오래된 백업 정리: 하루 한 번, 열고 30초 
 function takeLocalSnap(){try{let a=JSON.parse(localStorage.getItem(LSNAP)||'[]');const last=a[a.length-1];if(last&&Date.now()-last.t<30*60000)return;const s=JSON.stringify(dataSnapshot());if(s.length>800000||!itemTotal(S))return;a.push({t:Date.now(),s});while(a.length>3)a.shift();localStorage.setItem(LSNAP,JSON.stringify(a))}catch(e){}}
 const loadLocalSnaps=()=>{try{return JSON.parse(localStorage.getItem(LSNAP))||[]}catch(e){return[]}};
 
-/* 서버에서 받은 문서에 아직 못 보낸 변경(대기열)을 덧입혀 보여줌 */
-function applyServer(col,arr){linkMap=null;
- const out=arr.slice();recent=recent.filter(o=>o.until>Date.now());
- recent.filter(o=>o.col===col&&o.k==='set').forEach(o=>{const i=out.findIndex(x=>x.id===o.id);if(i>=0&&mOf(out[i])<o.m)out[i]={id:o.id,...o.data}}); // 방금 저장한 항목: 서버가 옛 값을 알려줘도 되돌리지 않음 (다른 기기가 지운 항목은 되살리지 않음)
- recent.filter(o=>o.col===col&&o.k==='del').forEach(o=>{const i=out.findIndex(x=>x.id===o.id);if(i>=0&&mOf(out[i])<=o.m)out.splice(i,1)}); // 방금 지운 항목이 옛 알림 때문에 되살아나지 않게
- outbox.filter(o=>o.col===col).forEach(o=>{const i=out.findIndex(x=>x.id===o.id);
-  if(o.k==='del'){if(i>=0&&mOf(out[i])<=o.m)out.splice(i,1)}
-  else if(i<0)out.push({id:o.id,...o.data});else if(mOf(out[i])<=o.m)out[i]={id:o.id,...o.data}});
- S[col]=out;
-}
 function syncState(){
- return stale?'stale':Object.keys(guard).length?'guard':mode==='local'?'local':mode!=='cloud'?'busy':lastErr?'err':(flushing||outbox.length)?'busy':'ok'}
+ return stale?'stale':Object.keys(guard).length?'guard':mode==='local'?'local':mode!=='cloud'?'busy':lastErr?'err':(pushing||outbox.length)?'busy':'ok'}
 function syncUI(){const e=$('#sync');if(!e)return;const st=syncState();
  e.className='sync'+(['local','guard','stale','err'].includes(st)?' bad':'');
  e.textContent={stale:'🔄 새로고침이 필요해요 (낡은 화면)',guard:'⚠️ 확인 필요 — 눌러서 확인',local:'📵 이 기기에만 저장 (눌러서 자세히)',err:'⚠️ 동기화 지연 — 자동 재시도 중 ('+outbox.length+'건 대기)',busy:'🔄 동기화 중…'+(outbox.length?' ('+outbox.length+'건)':''),ok:'☁️ 동기화됨 (폰·PC 공통) · 눌러서 관리'}[st]}
 let toastT;function toast(m){document.querySelectorAll('.toast').forEach(e=>e.remove());const e=document.createElement('div');e.className='toast';e.textContent=m;document.body.appendChild(e);clearTimeout(toastT);toastT=setTimeout(()=>e.remove(),2600)}
 let rq;function render(){cancelAnimationFrame(rq);rq=requestAnimationFrame(draw)}
+/* 처음 연결: 서버 내용을 받아 이 기기 내용과 합침. 서버에 새 저장소(sync)가 아직 없으면 예전 방식(문서별) 데이터를 한 번 읽어 옮김 — 예전 데이터는 그대로 남겨 둠 */
+async function loadInitial(att){
+ try{
+  const m=await db.doc('sync/meta').get(),mm=m.exists?m.data():null;
+  if(mm&&(mm.v||0)>APP_VER){stale=true;syncUI();toast('🔄 새 버전이 나왔어요. 새로고침해 주세요');return}
+  let migrated=false;
+  if(mm){let r=await pullMerge(mm);for(let i=0;!r&&i<4;i++){await new Promise(z=>setTimeout(z,1500));r=await pullMerge((await db.doc('sync/meta').get()).data()||mm)}
+   if(r==='guard'){loadedRemote=true;loadedAll=true;draw();return}
+   if(!r)throw{code:'merge'}}
+  else{
+   const rs=await Promise.all(COLS.map(c=>db.collection(c).get())),dl=await db.doc('meta/deleted').get();
+   const rem={deleted:dl.exists?(dl.data().ids||{}):{}};COLS.forEach((c,i)=>rem[c]=rs[i].docs.map(d=>({id:d.id,...d.data()})));
+   setServerCopy(rem);mergeCols(rem);cacheSave();migrated=true;
+  }
+  loadedRemote=true;loadedAll=true;lastErr='';perf.load=Date.now()-initT;
+  if(!S.goals.length&&!S.seeded){S.seeded={seeded:true};SEED.forEach(g=>put('goals',{...g}))}
+  render();syncUI();setTimeout(snapNow,500);
+  if(migrated||outbox.length)await push(migrated);
+  db.doc('sync/meta').onSnapshot(s=>{if(s.exists&&!s.metadata.fromCache)applyMeta(s.data())},e=>{lastErr=(e&&e.code)||'error';syncUI()});
+  db.doc('inbox/sevensplit').onSnapshot(s=>{if(s.exists)applyInbox(s.data())},e=>{});
+  cleanupOld();
+ }catch(e){lastErr='연결 지연(캐시 표시 중)';syncUI();if((att||0)<8)setTimeout(()=>loadInitial((att||0)+1),Math.min(30000,3000*((att||0)+1)))}
+}
+/* 환테크 세븐스플릿 자동 연동: 매일 작업이 inbox/sevensplit 에 값을 적으면, 앱이 받아서 자산에 반영 */
+function applyInbox(d){
+ if(!d||!loadedRemote||typeof d.value!=='number')return;
+ const a=S.assets.find(x=>x.id==='a_sevensplit');
+ if(a&&a.autoAt===d.autoAt&&a.value===d.value)return;
+ if(a&&a.autoAt&&d.autoAt&&a.autoAt>d.autoAt)return;
+ put('assets',{...(a||{id:'a_sevensplit',type:'환테크',name:'환테크 세븐스플릿',auto:'sevensplit'}),value:d.value,autoAt:d.autoAt,srcAt:d.srcAt,seven:d.seven});
+}
 async function init(){
  cacheLoad();draw();
  const use=n=>{try{return Promise.resolve(claude.use(n)).catch(()=>null)}catch(e){return Promise.resolve(null)}};
- const [c,ac,dc,sc]=await Promise.all([use('db'),use('assets'),use('downloads'),use('sample')]); // 예전에는 하나씩 차례로 기다렸어요
+ const [c,ac,dc,sc]=await Promise.all([use('db'),use('assets'),use('downloads'),use('sample')]);
  assetsCap=ac;dlCap=dc;sampleCap=sc;
  if(!c){mode='local';await seedLocal();loadedAll=true;draw();setTimeout(snapNow,500);return}
  db=c;mode='cloud';syncUI();
- const first={};let timer=setTimeout(()=>{if(Object.keys(first).length<COLS.length+1){lastErr='연결 지연(캐시 표시 중)';syncUI()}},10000);
- const got=k=>{first[k]=1;if(Object.keys(first).length===COLS.length+1){clearTimeout(timer);perf.load=Date.now()-initT;loadedAll=true;setTimeout(snapNow,500);if(lastErr.startsWith('연결')){lastErr='';syncUI()}}};
- COLS.forEach(col=>db.collection(col).onSnapshot(s=>{
-  const arr=s.docs.map(d=>({id:d.id,...d.data()}));
-  if(s.metadata.fromCache){if(!arr.length&&S[col].length)return;serverCopy[col]=arr;applyServer(col,arr);cacheSave();render();return} // 캐시가 비어 있다고 내 기기 데이터를 지우지 않음
-  got(col);serverCopy[col]=arr;
-  if(!arr.length&&S[col].length>=3&&!outbox.some(o=>o.col===col)){guard[col]=true;syncUI();render();return} // 있던 데이터가 갑자기 텅 빈 서버 → 자동으로 지우지 않고 확인을 요청
-  delete guard[col];applyServer(col,arr);cacheSave();render();syncUI();
-  if(col==='goals')seedCloud();
- },e=>{lastErr=(e&&e.code)||'error';syncUI()}));
- db.doc('meta/state').onSnapshot(s=>{
-  S.seeded=s.exists?s.data():null;
-  const v=s.exists?(s.data().v||0):0;
-  if(v>APP_VER&&!stale){stale=true;syncUI();toast('🔄 새 버전이 나왔어요. 새로고침해 주세요')} // 낡은 화면은 서버에 쓰지 않음
-  else if(!s.metadata.fromCache&&s.exists&&v<APP_VER&&!stale)db.doc('meta/state').set({...s.data(),v:APP_VER}).catch(()=>{});
-  if(!s.metadata.fromCache)got('meta');seedCloud();
- },e=>{});
- db.doc('meta/deleted').onSnapshot(s=>{if(s.exists){deletedIds={...(s.data().ids||{}),...deletedIds};cacheSave()}},e=>{});
- flush();cleanupOld();
+ await loadInitial(0);
  setInterval(pollRev,5000);pollRev();
 }
 let lastWeekSeen='';setInterval(()=>{const w=weekId(0);if(lastWeekSeen&&w!==lastWeekSeen){render()} // 앱을 켜 둔 채 월요일이 되면 조언 버튼·철칙을 자동으로 새로 그림
  lastWeekSeen=w},30000);setTimeout(()=>{lastWeekSeen=weekId(0)},0);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)render();});
-document.addEventListener('visibilitychange',()=>{if(!db)return;if(!document.hidden){flush();pollRev()}else if(outbox.length)flush()});
-addEventListener('online',()=>flush());
+document.addEventListener('visibilitychange',()=>{if(!db)return;if(!document.hidden){pollRev();if(outbox.length)push()}else if(outbox.length){clearTimeout(pushTimer);push()}});
+addEventListener('online',()=>push());
 const SEED=[{id:'g_apt',name:'서울 34평 아파트',emoji:'🏢',kind:'apt',target:1500000000,img:''},{id:'g_camaro',name:'쉐보레 카마로 컨버터블',emoji:'🏎️',kind:'car',target:75000000,img:''}];
 let seeding=false;
-async function seedCloud(){if(seeding||S.seeded||mode!=='cloud')return;if(S.goals.length){return}seeding=true;
- try{const m=await db.doc('meta/state').get();if(!m.exists){for(const g of SEED)await db.collection('goals').doc(g.id).set(clean(g));await db.doc('meta/state').set({seeded:true,v:APP_VER})}}catch(e){}seeding=false}
 async function seedLocal(){if(!S.goals.length&&!S.seeded){S.goals=SEED.map(g=>({...g}));S.seeded={seeded:true};cacheSave()}}
 
 /* ---------- 계산 ---------- */
@@ -808,13 +853,13 @@ ${(()=>{const R=ruleResults(-1);if(!R.length)return '';return `<div style="margi
 }
 async function getAdvice(){
  const st=adviceState();if(st==='done')return toast('이번 주 조언은 이미 받았어요 (주 1회)');if(st==='busy'||(adviceLive&&adviceLive.startsWith('⏳')))return toast('조언을 작성 중이에요. 잠시만 기다려 주세요');
- const wk=weekId(0);put('advice',{id:wk,pending:true,t:Date.now(),text:'',at:new Date().toLocaleString('ko-KR')}); // 누르는 즉시 잠금
+ const wk=weekId(0);put('advice',{id:wk,pending:true,t:Date.now(),text:'',at:new Date().toLocaleString('ko-KR')});schedulePush(0); // 누르는 즉시 잠금 + 서버에 바로 올림
  const b=$('#advBtn');if(b)b.disabled=true;adviceLive='⏳ 분석 중…';render();
  try{const r=await sampleCap(weekPrompt('json'),{modelTier:'default'});
   const j=parseAdviceJSON(r.text),at=new Date().toLocaleString('ko-KR');
-  if(j){const ai=cleanAI(j),st={v:2,stats:weekReportStats(),ai};put('advice',{id:wk,text:advToText(st),struct:st,at});adviceLive='';
+  if(j){const ai=cleanAI(j),st={v:2,stats:weekReportStats(),ai};put('advice',{id:wk,text:advToText(st),struct:st,at});schedulePush(0);adviceLive='';
    if(ai.rules.length)saveRules(ai.rules,'advice',targetRuleWeek());toast(ai.rules.length?'주간 리포트와 이번 주 철칙 3개가 저장됐어요':'주간 리포트가 저장됐어요')}
-  else{put('advice',{id:wk,text:r.text,at});adviceLive='';const rl=parseRules(r.text);if(rl.length)saveRules(rl,'advice',targetRuleWeek());toast(rl.length?'조언과 이번 주 철칙이 저장됐어요':'조언이 저장됐어요')}}
+  else{put('advice',{id:wk,text:r.text,at});schedulePush(0);adviceLive='';const rl=parseRules(r.text);if(rl.length)saveRules(rl,'advice',targetRuleWeek());toast(rl.length?'조언과 이번 주 철칙이 저장됐어요':'조언이 저장됐어요')}}
  catch(e){const d=S.advice.find(a=>a.id===wk);if(d&&d.pending)del('advice',wk);adviceLive=e&&e.code==='not_granted'?'허용되지 않았어요. 아래 "요약 복사"를 이용하세요.':'조언을 불러오지 못했어요 ('+((e&&e.code)||'error')+'). 잠시 후 다시 시도하거나 요약을 복사해 주세요.'}
  render();
 }
@@ -896,20 +941,15 @@ function syncMenu(){
  <div class="sub" style="margin-top:8px;line-height:1.5">저장 실패 시 대기열에 남아 자동 재시도해요. 서버에는 3시간 단위·매일 백업이 쌓이고, 이 기기에도 임시 저장본이 남아요.</div>`;
  h+=`<div class="row" style="margin-top:12px"><button class="btn g grow" data-a="close">닫기</button></div>`;sheet(h);
 }
-async function reloadAll(){const rs=await Promise.all(COLS.map(c=>db.collection(c).get()));rs.forEach((q,i)=>{const c=COLS[i],arr=q.docs.map(d=>({id:d.id,...d.data()}));serverCopy[c]=arr;applyServer(c,arr)});guard={};cacheSave();render();syncUI()}
-async function syncNow(){close();toast('🔄 동기화 중…');try{await flush();await reloadAll();toast(outbox.length?'일부는 아직 대기 중이에요':'✅ 최신 상태예요')}catch(e){toast('동기화하지 못했어요. 잠시 후 다시 시도해 주세요')}}
+async function reloadAll(){const m=await db.doc('sync/meta').get();if(!m.exists)return;const o=await fetchRemote(m.data());if(!o)throw{code:'fetch'};
+ COLS.forEach(c=>S[c]=(o[c]||[]).slice());deletedIds={...(o.deleted||{})};setServerCopy(o);remoteT=m.data().t;remoteR=m.data().r;guard={};cacheSave();render();syncUI()}
+async function syncNow(){close();toast('🔄 동기화 중…');try{await push();await pollRev();toast(outbox.length?'일부는 아직 대기 중이에요':'✅ 최신 상태예요')}catch(e){toast('동기화하지 못했어요. 잠시 후 다시 시도해 주세요')}}
 function pullServerAsk(){sheet(`<div class="mid">서버 내용으로 다시 불러올까요?</div><div class="sub" style="margin:6px 0 12px">${outbox.length?`아직 서버로 보내지 못한 ${outbox.length}건이 사라져요. `:''}이 기기의 현재 내용은 임시 저장본에 남겨 둘게요.</div><div class="row"><button class="btn g grow" data-a="close">취소</button><button class="btn grow" data-a="pullServerGo">불러오기</button></div>`)}
 async function pullServerGo(){close();takeLocalSnapForce();outbox=[];saveOb();try{await reloadAll();toast('✅ 서버 내용으로 바꿨어요')}catch(e){toast('불러오지 못했어요')}}
 function takeLocalSnapForce(){try{let a=JSON.parse(localStorage.getItem(LSNAP)||'[]');a.push({t:Date.now(),s:JSON.stringify(dataSnapshot())});while(a.length>3)a.shift();localStorage.setItem(LSNAP,JSON.stringify(a))}catch(e){}}
 function pushServerAsk(){sheet(`<div class="mid">이 기기 내용으로 서버를 덮어쓸까요?</div><div class="sub" style="margin:6px 0 12px">다른 기기에서 바꾼 내용은 사라져요. 덮어쓰기 직전의 서버 내용은 백업으로 남겨 둘게요.</div><div class="row"><button class="btn g grow" data-a="close">취소</button><button class="btn r grow" data-a="pushServerGo">덮어쓰기</button></div>`)}
-async function pushServerGo(){close();toast('⬆️ 올리는 중…');
- try{await writeBackup('pre-overwrite-'+Date.now(),{...serverCopy,deleted:deletedIds})}catch(e){}
- guard={};let n=0;
- for(const c of COLS){const have=new Set(S[c].map(x=>x.id));
-  S[c].forEach(o=>{o._m=Date.now()+1;enqueue({k:'set',col:c,id:o.id,data:clean(o),m:o._m});n++});
-  (serverCopy[c]||[]).forEach(o=>{if(!have.has(o.id))enqueue({k:'del',col:c,id:o.id,m:Date.now()})})}
- cacheSave();syncUI();toast(n+'건을 서버에 올리는 중이에요')}
-function guardAccept(){close();guard={};COLS.forEach(c=>{if(!(serverCopy[c]||[]).length&&!outbox.some(o=>o.col===c))S[c]=[]});cacheSave();render();syncUI()}
+async function pushServerGo(){close();toast('⬆️ 올리는 중…');takeLocalSnapForce();guard={};loadedRemote=true;await push(true,true);toast(lastErr?'올리지 못했어요. 자동으로 다시 시도해요':'✅ 이 기기 내용으로 서버를 바꿨어요')}
+function guardAccept(){close();COLS.forEach(c=>{if(guard[c])S[c]=[]});guard={};cacheSave();render();push(true,true)}
 /* 백업에 있는데 지금은 없는 것만 다시 넣기 (직접 지운 항목은 제외, 지우는 동작 없음) */
 function missingFrom(o,apply){
  const found=[];
